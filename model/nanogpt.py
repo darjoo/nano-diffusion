@@ -25,6 +25,33 @@ class DiffusionASCIIConfig:
     diffusion_steps: int = 128
 
 
+class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization.
+
+    Args:
+        dim: The dimension of the input tensor.
+        eps: A small value to avoid division by zero (default: 1e-6).
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply RMS normalization.
+
+        Args:
+            x: Input tensor of shape (batch_size, seq_len, dim).
+
+        Returns:
+            Normalized tensor of the same shape as input.
+        """
+        # Use PyTorch's RMS norm and apply learnable scale
+        x = F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
+        return x
+
+
 class MLP(nn.Module):
     """Multi-layer perceptron module with GELU activation.
 
@@ -50,42 +77,6 @@ class MLP(nn.Module):
         x = F.gelu(x)
         x = self.proj(x)
         return x
-
-
-def rotate_half(x: torch.Tensor) -> torch.Tensor:
-    """Helper function to rotate the last dimension of the tensor by half.
-
-    Args:
-        x: Input tensor of shape (..., head_dim).
-
-    Returns:
-        Rotated tensor of the same shape as input.
-    """
-    x1 = x[..., ::2]
-    x2 = x[..., 1::2]
-    return torch.cat((-x2, x1), dim=-1).reshape_as(x)
-
-
-def apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rot_dim: int) -> torch.Tensor:
-    """Apply rotary positional embeddings to the input tensor.
-
-    Args:
-        x: Input tensor of shape (..., seq_len, head_dim).
-        cos: Cosine positional embeddings of shape (seq_len, head_dim).
-        sin: Sine positional embeddings of shape (seq_len, head_dim).
-        rot_dim: Dimension up to which to apply rotary embeddings.
-
-    Returns:
-        Tensor with rotary positional embeddings applied.
-    """
-    x_rot = x[..., :rot_dim]
-    cos = cos[..., :rot_dim]
-    sin = sin[..., :rot_dim]
-
-    x_pass = x[..., rot_dim:]
-
-    x_rot = (x_rot * cos) + (rotate_half(x_rot) * sin)
-    return torch.cat((x_rot, x_pass), dim=-1)
 
 
 class BidirectionalSelfAttention(nn.Module):
@@ -124,6 +115,42 @@ class BidirectionalSelfAttention(nn.Module):
         self.value = nn.Linear(config.n_embd, config.n_embd, bias=False)
         self.proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
 
+    def _rotate_half(self, x: torch.Tensor) -> torch.Tensor:
+        """Helper function to rotate the last dimension of the tensor by half.
+
+        Args:
+            x: Input tensor of shape (..., head_dim).
+
+        Returns:
+            Rotated tensor of the same shape as input.
+        """
+        x1 = x[..., ::2]
+        x2 = x[..., 1::2]
+        return torch.cat((-x2, x1), dim=-1).reshape_as(x)
+
+    def _apply_rotary_pos_emb(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rot_dim: int
+    ) -> torch.Tensor:
+        """Apply rotary positional embeddings to the input tensor.
+
+        Args:
+            x: Input tensor of shape (..., seq_len, head_dim).
+            cos: Cosine positional embeddings of shape (seq_len, head_dim).
+            sin: Sine positional embeddings of shape (seq_len, head_dim).
+            rot_dim: Dimension up to which to apply rotary embeddings.
+
+        Returns:
+            Tensor with rotary positional embeddings applied.
+        """
+        x_rot = x[..., :rot_dim]
+        cos = cos[..., :rot_dim]
+        sin = sin[..., :rot_dim]
+
+        x_pass = x[..., rot_dim:]
+
+        x_rot = (x_rot * cos) + (self._rotate_half(x_rot) * sin)
+        return torch.cat((x_rot, x_pass), dim=-1)
+
     def forward(self, x: torch.Tensor, cos_sin: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """Forward pass through bidirectional self-attention.
 
@@ -145,7 +172,10 @@ class BidirectionalSelfAttention(nn.Module):
 
         # Apply RoPE
         cos, sin = cos_sin
-        q, k = apply_rotary_pos_emb(q, cos, sin, self.head_dim), apply_rotary_pos_emb(k, cos, sin, self.head_dim)
+        q, k = (
+            self._apply_rotary_pos_emb(q, cos, sin, self.head_dim),
+            self._apply_rotary_pos_emb(k, cos, sin, self.head_dim),
+        )
 
         q, k, v = (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))  # (batch, n_head, seq_len, head_dim)
 
@@ -156,3 +186,131 @@ class BidirectionalSelfAttention(nn.Module):
         y = y.transpose(1, 2).contiguous().view(batch, seq_len, self.n_embd)
         y = self.proj(y)
         return y
+
+
+class Block(nn.Module):
+    """Transformer block with bidirectional self-attention and MLP.
+
+    This module combines a bidirectional self-attention layer with a
+    multi-layer perceptron, using residual connections for both.
+
+    Args:
+        config: Configuration object containing model hyperparameters.
+
+    Attributes:
+        attn: Bidirectional self-attention module.
+        mlp: Multi-layer perceptron module.
+    """
+
+    def __init__(self, config: DiffusionASCIIConfig):
+        super().__init__()
+        self.attn = BidirectionalSelfAttention(config)
+        self.mlp = MLP(config)
+
+    def forward(self, x: torch.Tensor, cos_sin: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Forward pass through the transformer block.
+
+        Args:
+            x: Input tensor of shape (batch_size, seq_len, n_embd).
+            cos_sin: Tuple of (cos, sin) tensors for rotary positional embeddings,
+                each of shape (seq_len, head_dim).
+
+        Returns:
+            Output tensor of shape (batch_size, seq_len, n_embd) after applying
+            attention and MLP with residual connections.
+        """
+        x = x + self.attn(x, cos_sin)
+        x = x + self.mlp(x)
+        return x
+
+
+class DiffusionTransformer(nn.Module):
+    """A transformer model for diffusion-based text generation.
+
+    This model combines token embeddings with diffusion time step embeddings
+    to generate text through a denoising diffusion process.
+
+    Attributes:
+        config (DiffusionASCIIConfig): Configuration object containing model hyperparameters.
+        token_emb (nn.Embedding): Embedding layer for input tokens.
+        time_emb (nn.Embedding): Embedding layer for diffusion time steps.
+        blocks (nn.ModuleList): List of transformer blocks.
+        lm_head (nn.Linear): Output linear layer for token prediction.
+    """
+
+    def __init__(self, config: DiffusionASCIIConfig):
+        super().__init__()
+        self.config = config
+
+        self.token_emb = nn.Embedding(config.vocab_size, config.n_embd)
+        self.time_emb = nn.Embedding(config.diffusion_steps, config.n_embd)
+        self.time_norm = RMSNorm(config.n_embd)
+        self.block_norm = RMSNorm(config.n_embd)
+
+        self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layer)])
+
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+
+        # Rotary positional embeddings
+        self.rot_seq_len = config.seq_len * 2
+        head_dim = config.n_embd // config.n_head
+        cos, sin = self._compute_rotary_pos_cache(self.rot_seq_len, head_dim)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+    def _init_weights(self, module: nn.Module):
+        """Initialize weights of the model.
+
+        Args:
+            module: The module to initialize.
+        """
+        if isinstance(module, nn.Linear):
+            module.weight.data.normal_(mean=0.0, std=0.02)
+            if module.bias is not None:
+                module.bias.data.zero_()
+        elif isinstance(module, nn.Embedding):
+            module.weight.data.normal_(mean=0.0, std=1.0)
+
+    def _compute_rotary_pos_cache(
+        self, seq_len: int, head_dim: int, base: int = 10000
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        channel_range = torch.arange(0, head_dim, 2.0, dtype=torch.float32)
+        inv_freq = 1.0 / (base ** (channel_range / head_dim))
+        positions = torch.arange(seq_len, dtype=torch.float32)
+        freqs = torch.outer(positions, inv_freq)
+        cos, sin = freqs.cos()[None, None, :, :], freqs.sin()[None, None, :, :]  # (1, 1, seq_len, head_dim)
+
+        return cos, sin
+
+    def forward(self, x_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Forward pass through the diffusion transformer.
+
+        Args:
+            x_t: Noisy token tensor at diffusion step t, of shape (batch_size, seq_len).
+            t: Diffusion time step tensor of shape (batch_size,).
+
+        Returns:
+            Logits tensor of shape (batch_size, seq_len, vocab_size) predicting
+            the clean tokens.
+        """
+        _, seq_len = x_t.size()  # (batch_size, seq_len)
+
+        # Embed tokens and time steps
+        x = self.token_emb(x_t)  # (batch_size, seq_len, n_embd)
+        t_emb = self.time_emb(t)  # (batch_size, n_embd)
+
+        # Add time embeddings to token embeddings
+        x = x + t_emb.unsqueeze(1)  # (batch_size, seq_len, n_embd)
+        x = self.time_norm(x)
+
+        # Prepare rotary positional embeddings
+        cos_sin = (self.cos[:, :seq_len], self.sin[:, :seq_len])
+
+        # Pass through transformer blocks
+        for block in self.blocks:
+            x = block(x, cos_sin)
+        x = self.block_norm(x)
+
+        # Output logits
+        logits = self.lm_head(x)  # (batch_size, seq_len, vocab_size)
+        return logits
