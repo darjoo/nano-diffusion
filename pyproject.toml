@@ -1,0 +1,58 @@
+[project]
+name = "nano-diffusion"
+version = "0.1.0"
+description = "Nano diffusion model"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.3.4",
+    "ruff>=0.14.5",
+    "torch>=2.9.1",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true
+
+[tool.ruff]
+# Target Python version
+target-version = "py311"
+
+# A curated rule set: correctness, performance, readability
+select = [
+    "E",   # pycodestyle errors
+    "F",   # Pyflakes (actual bugs)
+    "W",   # pycodestyle warnings
+    "I",   # Import sorting
+    "UP",  # pyupgrade: modern Python syntax
+    "N",   # pep8-naming
+    "D",   # docstring checks (tame)
+    "B",   # flake8-bugbear: common pitfalls
+    "A",   # flake8-annotations: type hints (minimal)
+    "SIM", # flake8-simplify
+    "C4",  # flake8-comprehensions
+    "RUF", # Ruff-specific goodness
+]
+
+# Commonly considered too noisy — we turn these off
+ignore = [
+    "D100", "D104",        # Require module & package docstrings (annoying)
+    "D107",                # Require __init__ docstring
+    "A003",                # Class attribute shadowing builtin (too strict)
+    "UP037",               # Avoid type aliases that some teams prefer
+    "N812",                # Lowercase imported as non-lowercase
+]
+
+# Auto-fix when running `ruff check --fix`
+fix = true
+
+# Line length
+line-length = 120
+
+[tool.ruff.isort]
+combine-as-imports = true
+force-sort-within-sections = true
+
+[tool.ruff.pydocstyle]
+convention = "google"     # or "numpy" if you prefer
