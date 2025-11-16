@@ -16,40 +16,14 @@ class DiffusionASCIIConfig:
         diffusion_steps: Number of diffusion steps (default: 128).
     """
 
-    seq_len: int = 1024
+    seq_len: int = 256
     vocab_size: int = 128  # ASCII characters, 0-127
     mask_token_id: int = 0  # The [MASK] token ID
     n_layer: int = 6
     n_head: int = 6
     n_embd: int = 384
     diffusion_steps: int = 128
-
-
-class RMSNorm(nn.Module):
-    """Root Mean Square Layer Normalization.
-
-    Args:
-        dim: The dimension of the input tensor.
-        eps: A small value to avoid division by zero (default: 1e-6).
-    """
-
-    def __init__(self, dim: int, eps: float = 1e-6):
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply RMS normalization.
-
-        Args:
-            x: Input tensor of shape (batch_size, seq_len, dim).
-
-        Returns:
-            Normalized tensor of the same shape as input.
-        """
-        # Use PyTorch's RMS norm and apply learnable scale
-        x = F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
-        return x
+    context_len: int = 16  # Number of context tokens that are never masked
 
 
 class MLP(nn.Module):
@@ -74,7 +48,7 @@ class MLP(nn.Module):
             Output tensor of shape (batch_size, seq_len, n_embd).
         """
         x = self.fc(x)
-        x = F.gelu(x)
+        x = F.relu(x) ** 2
         x = self.proj(x)
         return x
 
@@ -126,7 +100,7 @@ class BidirectionalSelfAttention(nn.Module):
         """
         x1 = x[..., ::2]
         x2 = x[..., 1::2]
-        return torch.cat((-x2, x1), dim=-1).reshape_as(x)
+        return torch.stack((-x2, x1), dim=-1).reshape(x.shape)
 
     def _apply_rotary_pos_emb(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rot_dim: int
@@ -143,13 +117,13 @@ class BidirectionalSelfAttention(nn.Module):
             Tensor with rotary positional embeddings applied.
         """
         x_rot = x[..., :rot_dim]
+        x_pass = x[..., rot_dim:]
+
         cos = cos[..., :rot_dim]
         sin = sin[..., :rot_dim]
 
-        x_pass = x[..., rot_dim:]
-
-        x_rot = (x_rot * cos) + (self._rotate_half(x_rot) * sin)
-        return torch.cat((x_rot, x_pass), dim=-1)
+        x_rotated = x_rot * cos + self._rotate_half(x_rot) * sin
+        return torch.cat((x_rotated, x_pass), dim=-1)
 
     def forward(self, x: torch.Tensor, cos_sin: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """Forward pass through bidirectional self-attention.
@@ -244,8 +218,8 @@ class DiffusionTransformer(nn.Module):
 
         self.token_emb = nn.Embedding(config.vocab_size, config.n_embd)
         self.time_emb = nn.Embedding(config.diffusion_steps, config.n_embd)
-        self.time_norm = RMSNorm(config.n_embd)
-        self.block_norm = RMSNorm(config.n_embd)
+        self.time_norm = nn.RMSNorm(config.n_embd, eps=1e-6)
+        self.block_norm = nn.RMSNorm(config.n_embd, eps=1e-6)
 
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layer)])
 
@@ -258,6 +232,23 @@ class DiffusionTransformer(nn.Module):
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
 
+    def init_weights(self):
+        """Initialize weights for the entire model.
+
+        Applies standard weight initialization to all modules, then zeros out
+        the lm_head weights and the projection layers in attention and MLP blocks.
+        """
+        self.apply(self._init_weights)
+
+        # Intialize lm_head weights to zero
+        self.lm_head.weight.data.zero_()
+
+        # Initialize attention and mlp layers in blocks to zero
+        # Helps stabilize training at the beginning for diffusion models
+        for block in self.blocks:
+            block.attn.proj.weight.data.zero_()
+            block.mlp.proj.weight.data.zero_()
+
     def _init_weights(self, module: nn.Module):
         """Initialize weights of the model.
 
@@ -269,18 +260,37 @@ class DiffusionTransformer(nn.Module):
             if module.bias is not None:
                 module.bias.data.zero_()
         elif isinstance(module, nn.Embedding):
-            module.weight.data.normal_(mean=0.0, std=1.0)
+            module.weight.data.normal_(mean=0.0, std=0.02)
 
     def _compute_rotary_pos_cache(
         self, seq_len: int, head_dim: int, base: int = 10000
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        channel_range = torch.arange(0, head_dim, 2.0, dtype=torch.float32)
-        inv_freq = 1.0 / (base ** (channel_range / head_dim))
-        positions = torch.arange(seq_len, dtype=torch.float32)
-        freqs = torch.outer(positions, inv_freq)
-        cos, sin = freqs.cos()[None, None, :, :], freqs.sin()[None, None, :, :]  # (1, 1, seq_len, head_dim)
+        device = self.get_device()
+
+        half_dim = head_dim // 2
+        channel_range = torch.arange(0, half_dim, dtype=torch.float32, device=device)
+        inv_freq = 1.0 / (base ** (channel_range / half_dim))
+        positions = torch.arange(seq_len, dtype=torch.float32, device=device)
+        freqs = torch.outer(positions, inv_freq)  # (seq_len, half_dim)
+
+        cos = freqs.cos()
+        sin = freqs.sin()
+
+        cos = torch.stack((cos, cos), dim=-1).reshape(seq_len, head_dim)
+        sin = torch.stack((sin, sin), dim=-1).reshape(seq_len, head_dim)
+
+        cos = cos[None, :, None, :]
+        sin = sin[None, :, None, :]
 
         return cos, sin
+
+    def get_device(self) -> torch.device:
+        """Get the device on which the model's parameters are located.
+
+        Returns:
+            The device of the model's parameters.
+        """
+        return self.token_emb.weight.device
 
     def forward(self, x_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         """Forward pass through the diffusion transformer.
@@ -314,3 +324,198 @@ class DiffusionTransformer(nn.Module):
         # Output logits
         logits = self.lm_head(x)  # (batch_size, seq_len, vocab_size)
         return logits
+
+    @torch.inference_mode()
+    def sample_topk(
+        self,
+        batch_size: int,
+        seq_len: int,
+        k: int = 10,
+        num_steps: int | None = None,
+        temperature: float = 1.0,
+        context_tokens: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """Generate sequences using top-k confidence sampling.
+
+        Args:
+            batch_size: Number of sequences to generate.
+            seq_len: Length of each sequence.
+            k: Number of top-confidence positions to unmask per step, by default 10.
+            num_steps: Number of sampling steps, defaults to seq_len if None.
+            temperature: Sampling temperature, by default 1.0.
+            context_tokens: Context tokens to condition generation, by default None.
+
+        Returns:
+            Generated token sequences of shape (batch_size, seq_len).
+        """
+        device = self.get_device()
+        if num_steps is None:
+            num_steps = seq_len  # Maximum steps
+
+        # Initialize with all masked tokens
+        x = torch.full((batch_size, seq_len), self.config.mask_token_id, dtype=torch.long, device=device)
+
+        # Context tokens provided
+        if context_tokens is not None:
+            context_len = context_tokens.size(1)
+            x[:, :context_len] = context_tokens.to(device)
+
+        # Track masked positions
+        masked_positions = torch.ones(batch_size, seq_len, dtype=torch.bool, device=device)
+
+        if context_tokens is not None:
+            masked_positions[:, :context_len] = False  # Do not sample context tokens
+
+        # Decode tokens step by step
+        for step in range(num_steps):
+            # Check if all tokens are unmasked
+            if not masked_positions.any():
+                break
+
+            # Create timestep (use step as proxy for timestep)
+            t_batch = torch.full((batch_size,), step, dtype=torch.long, device=device)
+            t_batch = torch.clamp(t_batch, 0, max=self.config.diffusion_steps - 1)
+
+            # Predict logits
+            logits = self.forward(x, t_batch)  # (batch_size, seq_len, vocab_size)
+
+            # Get confidence scores (max probability for each position)
+            probs = F.softmax(logits / temperature, dim=-1)  # (batch_size, seq_len, vocab_size)
+            confidences, predicted_tokens = torch.max(probs, dim=-1)  # (batch_size, seq_len)
+
+            # Ignore already unmasked positions
+            confidences = confidences.masked_fill(~masked_positions, -float("inf"))
+
+            # Select top-k positions to unmask
+            k_actual = min(k, masked_positions.sum(dim=1).max().item())
+            _, topk_indices = torch.topk(confidences, k_actual, dim=1)
+
+            # Update the top-K positions
+            for batch in range(batch_size):
+                for idx in topk_indices[batch]:
+                    if masked_positions[batch, idx]:
+                        x[batch, idx] = predicted_tokens[batch, idx]
+                        masked_positions[batch, idx] = False
+
+        return x
+
+    @torch.inference_mode()
+    def sample_confidence(
+        self,
+        batch_size: int,
+        seq_len: int,
+        num_steps: int | None = None,
+        temperature: float = 1.0,
+        context_tokens: torch.Tensor = None,
+        confidence_threshold: float = 0.95,
+    ) -> torch.Tensor:
+        """Generate sequences using confidence threshold sampling.
+
+        Args:
+            batch_size: Number of sequences to generate.
+            seq_len: Length of each sequence.
+            num_steps: Number of sampling steps, defaults to seq_len if None.
+            temperature: Sampling temperature, by default 1.0.
+            context_tokens: Context tokens to condition generation, by default None.
+            confidence_threshold: Confidence threshold for unmasking, by default 0.95.
+
+        Returns:
+            Generated token sequences of shape (batch_size, seq_len).
+        """
+        device = self.get_device()
+        if num_steps is None:
+            num_steps = seq_len  # Maximum steps
+
+        # Initialize with all masked tokens
+        x = torch.full((batch_size, seq_len), self.config.mask_token_id, dtype=torch.long, device=device)
+
+        # Context tokens provided
+        if context_tokens is not None:
+            context_len = context_tokens.size(1)
+            x[:, :context_len] = context_tokens.to(device)
+
+        # Track masked positions
+        masked_positions = torch.ones(batch_size, seq_len, dtype=torch.bool, device=device)
+
+        if context_tokens is not None:
+            masked_positions[:, :context_len] = False  # Do not sample context tokens
+
+        # Decode tokens step by step
+        for step in range(num_steps):
+            # Check if all tokens are unmasked
+            if not masked_positions.any():
+                break
+
+            # Create timestep (use step as proxy for timestep)
+            t_batch = torch.full((batch_size,), step, dtype=torch.long, device=device)
+            t_batch = torch.clamp(t_batch, 0, max=self.config.diffusion_steps - 1)
+
+            # Predict logits
+            logits = self.forward(x, t_batch)  # (batch_size, seq_len, vocab_size)
+
+            # Get confidence scores (max probability for each position)
+            probs = F.softmax(logits / temperature, dim=-1)  # (batch_size, seq_len, vocab_size)
+            confidences, predicted_tokens = torch.max(probs, dim=-1)  # (batch_size, seq_len)
+
+            # Select positions above confidence threshold
+            selected_positions = (confidences >= confidence_threshold) & masked_positions
+
+            for batch in range(batch_size):
+                if masked_positions[batch].any() and not selected_positions[batch].any():
+                    # Decode highest confidence token if none meet threshold
+                    masked_confidences = confidences[batch].clone()
+                    masked_confidences[~masked_positions[batch]] = -float("inf")
+                    best_idx = torch.argmax(masked_confidences)
+                    selected_positions[batch, best_idx] = True
+
+            # Update positions above threshold
+            x = torch.where(selected_positions, predicted_tokens, x)
+            masked_positions = masked_positions & ~selected_positions
+
+        return x
+
+    @torch.inference_mode()
+    def sample(
+        self,
+        batch_size: int,
+        seq_len: int,
+        num_steps: int | None = None,
+        temperature: float = 1.0,
+        context_tokens: torch.Tensor | None = None,
+        method: str = "confidence",
+        k=None,
+        confidence_threshold: float = 0.95,
+    ) -> torch.Tensor:
+        """Generate sequences using specified sampling method.
+
+        Args:
+            batch_size: Number of sequences to generate.
+            seq_len: Length of each sequence.
+            num_steps: Number of sampling steps.
+            temperature: Sampling temperature, by default 1.0.
+            context_tokens: Context tokens to condition generation, by default None.
+            method: Sampling method ("topk" or "confidence"), by default "confidence".
+            k: Number of top positions to unmask per step (for topk method), by default None.
+            confidence_threshold: Confidence threshold for unmasking (for confidence method), by default 0.95.
+
+        Returns:
+            Generated token sequences of shape (batch_size, seq_len).
+
+        Raises:
+            ValueError: If method is not "topk" or "confidence".
+        """
+        if method == "topk":
+            if k is None:
+                k = max(1, seq_len // 10)  # Default to decode top 10% tokens
+            return self.sample_topk(batch_size, seq_len, num_steps, k, temperature, context_tokens)
+        elif method == "confidence":
+            return self.sample_confidence(
+                batch_size,
+                seq_len,
+                num_steps,
+                temperature,
+                context_tokens,
+                confidence_threshold,
+            )
+        else:
+            raise ValueError(f"Unknown sampling method: {method}")
