@@ -507,7 +507,14 @@ class DiffusionTransformer(nn.Module):
         if method == "topk":
             if k is None:
                 k = max(1, seq_len // 10)  # Default to decode top 10% tokens
-            return self.sample_topk(batch_size, seq_len, num_steps, k, temperature, context_tokens)
+            return self.sample_topk(
+                batch_size=batch_size,
+                seq_len=seq_len,
+                k=k,
+                num_steps=num_steps,
+                temperature=temperature,
+                context_tokens=context_tokens,
+            )
         elif method == "confidence":
             return self.sample_confidence(
                 batch_size,
