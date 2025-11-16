@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.3.4",
+    "rich>=13.9.4",
     "ruff>=0.14.5",
     "torch>=2.9.1",
     "tqdm>=4.67.1",
@@ -20,6 +21,13 @@ explicit = true
 # Target Python version
 target-version = "py311"
 
+# Auto-fix when running `ruff check --fix`
+fix = true
+
+# Line length
+line-length = 120
+
+[tool.ruff.lint]
 # A curated rule set: correctness, performance, readability
 select = [
     "E",   # pycodestyle errors
@@ -45,15 +53,9 @@ ignore = [
     "N812",                # Lowercase imported as non-lowercase
 ]
 
-# Auto-fix when running `ruff check --fix`
-fix = true
-
-# Line length
-line-length = 120
-
-[tool.ruff.isort]
+[tool.ruff.lint.isort]
 combine-as-imports = true
 force-sort-within-sections = true
 
-[tool.ruff.pydocstyle]
+[tool.ruff.lint.pydocstyle]
 convention = "google"     # or "numpy" if you prefer
