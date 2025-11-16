@@ -399,6 +399,57 @@ class DiffusionTransformer(nn.Module):
 
         return x
 
+    def _confidence_sampling_step(
+        self,
+        x: torch.Tensor,
+        masked_positions: torch.Tensor,
+        step: int,
+        temperature: float,
+        confidence_threshold: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Perform a single step of confidence-based sampling.
+
+        Args:
+            x: Current token tensor of shape (batch_size, seq_len).
+            masked_positions: Boolean mask of shape (batch_size, seq_len) indicating masked positions.
+            step: Current sampling step.
+            temperature: Sampling temperature.
+            confidence_threshold: Confidence threshold for unmasking.
+
+        Returns:
+            Tuple of (updated tokens, updated masked_positions).
+        """
+        device = self.get_device()
+        batch_size = x.size(0)
+
+        # Create timestep
+        t_batch = torch.full((batch_size,), step, dtype=torch.long, device=device)
+        t_batch = torch.clamp(t_batch, 0, max=self.config.diffusion_steps - 1)
+
+        # Predict logits
+        logits = self.forward(x, t_batch)  # (batch_size, seq_len, vocab_size)
+
+        # Get confidence scores (max probability for each position)
+        probs = F.softmax(logits / temperature, dim=-1)  # (batch_size, seq_len, vocab_size)
+        confidences, predicted_tokens = torch.max(probs, dim=-1)  # (batch_size, seq_len)
+
+        # Select positions above confidence threshold
+        selected_positions = (confidences >= confidence_threshold) & masked_positions
+
+        for batch in range(batch_size):
+            if masked_positions[batch].any() and not selected_positions[batch].any():
+                # Decode highest confidence token if none meet threshold
+                masked_confidences = confidences[batch].clone()
+                masked_confidences[~masked_positions[batch]] = -float("inf")
+                best_idx = torch.argmax(masked_confidences)
+                selected_positions[batch, best_idx] = True
+
+        # Update positions above threshold
+        x = torch.where(selected_positions, predicted_tokens, x)
+        masked_positions = masked_positions & ~selected_positions
+
+        return x, masked_positions
+
     @torch.inference_mode()
     def sample_confidence(
         self,
@@ -446,31 +497,9 @@ class DiffusionTransformer(nn.Module):
             if not masked_positions.any():
                 break
 
-            # Create timestep (use step as proxy for timestep)
-            t_batch = torch.full((batch_size,), step, dtype=torch.long, device=device)
-            t_batch = torch.clamp(t_batch, 0, max=self.config.diffusion_steps - 1)
-
-            # Predict logits
-            logits = self.forward(x, t_batch)  # (batch_size, seq_len, vocab_size)
-
-            # Get confidence scores (max probability for each position)
-            probs = F.softmax(logits / temperature, dim=-1)  # (batch_size, seq_len, vocab_size)
-            confidences, predicted_tokens = torch.max(probs, dim=-1)  # (batch_size, seq_len)
-
-            # Select positions above confidence threshold
-            selected_positions = (confidences >= confidence_threshold) & masked_positions
-
-            for batch in range(batch_size):
-                if masked_positions[batch].any() and not selected_positions[batch].any():
-                    # Decode highest confidence token if none meet threshold
-                    masked_confidences = confidences[batch].clone()
-                    masked_confidences[~masked_positions[batch]] = -float("inf")
-                    best_idx = torch.argmax(masked_confidences)
-                    selected_positions[batch, best_idx] = True
-
-            # Update positions above threshold
-            x = torch.where(selected_positions, predicted_tokens, x)
-            masked_positions = masked_positions & ~selected_positions
+            x, masked_positions = self._confidence_sampling_step(
+                x, masked_positions, step, temperature, confidence_threshold
+            )
 
         return x
 

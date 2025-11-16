@@ -41,6 +41,7 @@ select = [
     "A",   # flake8-annotations: type hints (minimal)
     "SIM", # flake8-simplify
     "C4",  # flake8-comprehensions
+    "ARG", # flake8-arg-names
     "RUF", # Ruff-specific goodness
 ]
 

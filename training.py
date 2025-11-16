@@ -104,7 +104,7 @@ def decode_tokens(tokens: torch.Tensor) -> str:
     return text
 
 
-def get_data_loader(data_path: str, batch_size: int, seq_len: int, device: str):
+def get_data_loader(data_path: str, batch_size: int, seq_len: int, device: str) -> tuple[callable, int]:
     """Create a data loader for text data.
 
     Args:
@@ -143,7 +143,7 @@ def train_step(
     x_0: torch.Tensor,
     mask_schedule: MaskedDiffusionSchedule,
     optimizer: torch.optim.Optimizer,
-):
+) -> torch.Tensor:
     """Perform a single training step.
 
     Args:
@@ -203,13 +203,13 @@ def get_random_context(dataset_tokens: torch.Tensor, context_len: int, batch_siz
 
 def train(
     model: DiffusionTransformer,
-    data_loader,
+    data_loader: callable,
     mask_schedule: MaskedDiffusionSchedule,
     optimizer: torch.optim.Optimizer,
     num_steps: int,
     sample_interval: int,
-    dataset_tokens=None,
-):
+    dataset_tokens: torch.Tensor | None = None,
+) -> None:
     """Train the diffusion transformer model.
 
     Args:
@@ -257,7 +257,7 @@ def train(
             model.train()
 
 
-def main():
+def main() -> None:
     """Main training function for the diffusion transformer model."""
     # Hyperparameters
     batch_size = 64
