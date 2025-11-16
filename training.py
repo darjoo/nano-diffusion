@@ -1,5 +1,3 @@
-import math
-
 import torch
 import torch.nn.functional as F
 import tqdm
@@ -93,7 +91,7 @@ def encode_text(text: str) -> torch.Tensor:
     return tokens
 
 
-def decode_text(tokens: torch.Tensor) -> str:
+def decode_tokens(tokens: torch.Tensor) -> str:
     """Decode token tensor to text.
 
     Args:
@@ -252,7 +250,7 @@ def train(
                 )
 
                 # Decode samples
-                text = decode_text(samples[0])
+                text = decode_tokens(samples[0])
                 prog_bar.write(f"\nSampled Text at step {step + 1}:")
                 prog_bar.write(text)
                 prog_bar.write("--- End sample ---\n")
