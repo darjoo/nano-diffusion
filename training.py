@@ -1,5 +1,9 @@
+import os
+
 import torch
+from torch.amp.grad_scaler import GradScaler
 import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset, random_split
 import tqdm
 
 from model import DiffusionASCIIConfig, DiffusionTransformer
@@ -104,38 +108,105 @@ def decode_tokens(tokens: torch.Tensor) -> str:
     return text
 
 
-def get_data_loader(data_path: str, batch_size: int, seq_len: int, device: str) -> tuple[callable, int]:
-    """Create a data loader for text data.
+class TextDataset(Dataset):
+    """Dataset for text data."""
+
+    def __init__(self, text: str, seq_len: int):
+        self.tokens = encode_text(text)
+        self.seq_len = seq_len
+        # Calculate number of samples
+        self.n_samples = len(self.tokens) // seq_len
+        # Truncate to fit
+        self.tokens = self.tokens[: self.n_samples * seq_len]
+        self.tokens = self.tokens.view(-1, seq_len)
+
+    def __len__(self) -> int:
+        """Return the number of samples in the dataset."""
+        return self.n_samples
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        """Get a sample from the dataset."""
+        return self.tokens[idx]
+
+
+def create_dataloaders(
+    data_path: str, batch_size: int, seq_len: int, val_split: float = 0.1
+) -> tuple[DataLoader, DataLoader, torch.Tensor]:
+    """Create train and validation dataloaders.
 
     Args:
         data_path: Path to the text data file.
         batch_size: Batch size for data loading.
         seq_len: Sequence length for each sample.
-        device: Device to load the data onto.
+        val_split: Fraction of data to use for validation.
 
     Returns:
-        A generator yielding batches of tokens.
+        Tuple of (train_loader, val_loader, full_dataset_tokens).
     """
     with open(data_path, encoding="utf-8") as f:
         text = f.read()
 
-    # Convert to tokens
-    tokens = encode_text(text)
+    dataset = TextDataset(text, seq_len)
 
-    # Create batches
-    num_batches = len(tokens) // (batch_size * seq_len)
-    tokens = tokens[: num_batches * batch_size * seq_len]
-    tokens = tokens.view(batch_size, -1)
+    # Split into train and val
+    val_size = int(len(dataset) * val_split)
+    train_size = len(dataset) - val_size
+    train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
 
-    num_batches_per_epoch = tokens.size(1) // seq_len
+    num_workers = min(4, os.cpu_count() or 1)
+    train_loader = DataLoader(
+        train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True
+    )
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
 
-    def data_generator():
-        while True:
-            for i in range(0, num_batches_per_epoch * seq_len, seq_len):
-                batch = tokens[:, i : i + seq_len].to(device)
-                yield batch
+    return train_loader, val_loader, dataset.tokens.view(-1)
 
-    return data_generator(), num_batches_per_epoch
+
+@torch.no_grad()
+def evaluate(
+    model: DiffusionTransformer,
+    data_loader: DataLoader,
+    mask_schedule: MaskedDiffusionSchedule,
+    device: torch.device,
+) -> float:
+    """Evaluate the model on the validation set.
+
+    Args:
+        model: The model to evaluate.
+        data_loader: Validation data loader.
+        mask_schedule: Schedule for masking tokens.
+        device: Device to run evaluation on.
+
+    Returns:
+        Average loss on the validation set.
+    """
+    model.eval()
+    total_loss = 0.0
+    total_batches = 0
+
+    for x_0 in data_loader:
+        x_0 = x_0.to(device)
+        batch_size, _ = x_0.shape
+
+        # Sample random timesteps
+        t = torch.randint(0, mask_schedule.timesteps, (batch_size,), device=device)
+
+        # Add masks
+        x_t = mask_schedule.add_masks(x_0, t)
+
+        # Predict
+        logits = model(x_t, t)
+
+        # Compute loss
+        mask = x_t == mask_schedule.mask_token_id
+        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), x_0.view(-1), reduction="none")
+        loss = (loss.view(batch_size, -1) * mask).sum() / (mask.sum() + 1e-8)
+
+        total_loss += loss.item()
+        total_batches += 1
+
+    model.train()
+    return total_loss / total_batches if total_batches > 0 else 0.0
 
 
 def train_step(
@@ -143,6 +214,7 @@ def train_step(
     x_0: torch.Tensor,
     mask_schedule: MaskedDiffusionSchedule,
     optimizer: torch.optim.Optimizer,
+    scaler: torch.cuda.amp.GradScaler | None = None,
 ) -> torch.Tensor:
     """Perform a single training step.
 
@@ -151,6 +223,7 @@ def train_step(
         x_0: Original input tokens of shape (batch_size, seq_len).
         mask_schedule: Schedule for masking tokens.
         optimizer: Optimizer for updating model parameters.
+        scaler: Gradient scaler for mixed precision training.
 
     Returns:
         The training loss value.
@@ -164,21 +237,34 @@ def train_step(
     # Add masks
     x_t = mask_schedule.add_masks(x_0, t)
 
-    # Predict original tokens
-    logits = model(x_t, t)
+    # Mixed precision context
+    use_amp = scaler is not None
+    dtype = torch.float16 if device.type == "cuda" else torch.bfloat16
 
-    # Compute loss
-    mask = x_t == mask_schedule.mask_token_id  # Only compute loss on masked tokens (batch_size, seq_len)
-    loss = F.cross_entropy(logits.view(-1, logits.size(-1)), x_0.view(-1), reduction="none")
-    loss = (loss.view(batch_size, -1) * mask).sum() / (
-        mask.sum() + 1e-8
-    )  # Average loss over masked tokens (safe division)
+    # Predict original tokens
+    with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+        logits = model(x_t, t)
+
+        # Compute loss
+        mask = x_t == mask_schedule.mask_token_id  # Only compute loss on masked tokens (batch_size, seq_len)
+        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), x_0.view(-1), reduction="none")
+        loss = (loss.view(batch_size, -1) * mask).sum() / (
+            mask.sum() + 1e-8
+        )  # Average loss over masked tokens (safe division)
 
     # Backpropagation
     optimizer.zero_grad()
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-    optimizer.step()
+
+    if scaler is not None:
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
 
     return loss.detach()
 
@@ -203,39 +289,61 @@ def get_random_context(dataset_tokens: torch.Tensor, context_len: int, batch_siz
 
 def train(
     model: DiffusionTransformer,
-    data_loader: callable,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
     mask_schedule: MaskedDiffusionSchedule,
     optimizer: torch.optim.Optimizer,
     num_steps: int,
     sample_interval: int,
     dataset_tokens: torch.Tensor | None = None,
+    device: torch.device | None = None,
 ) -> None:
     """Train the diffusion transformer model.
 
     Args:
         model: The model to train.
-        data_loader: Data loader yielding batches of tokens.
+        train_loader: Data loader yielding batches of tokens.
+        val_loader: Validation data loader.
         mask_schedule: Schedule for masking tokens.
         optimizer: Optimizer for updating model parameters.
         num_steps: Total number of training steps.
         sample_interval: Interval for generating samples during training.
         dataset_tokens: Full dataset tokens for context sampling, by default None.
+        device: Device to run training on.
     """
+    if device is None:
+        device = torch.device("cpu")
+
+    # For mixed precision training
+    scaler = GradScaler(device="cuda", enabled=(device.type == "cuda"))
+
     model.train()
     prog_bar = tqdm.tqdm(range(num_steps), desc="Training", unit="step")
+
+    train_iter = iter(train_loader)
+
     for step in prog_bar:
         # Get batch
-        x_0 = next(data_loader)  # (batch_size, seq_len)
+        try:
+            x_0 = next(train_iter)
+        except StopIteration:
+            train_iter = iter(train_loader)
+            x_0 = next(train_iter)
+
+        x_0 = x_0.to(device)
 
         # Training step
-        loss = train_step(model, x_0, mask_schedule, optimizer)
+        loss = train_step(model, x_0, mask_schedule, optimizer, scaler)
 
         # Update progress bar every 20 steps
         if (step + 1) % 20 == 0:
             prog_bar.set_postfix({"loss": f"{loss.item():.4f}"})
 
-        # Sample generation
+        # Validation and Sample generation
         if (step + 1) % sample_interval == 0:
+            val_loss = evaluate(model, val_loader, mask_schedule, device)
+            prog_bar.write(f"Step {step + 1}: Validation Loss: {val_loss:.4f}")
+
             model.eval()
             with torch.no_grad():
                 context_tokens = None
@@ -259,6 +367,15 @@ def train(
 
 def main() -> None:
     """Main training function for the diffusion transformer model."""
+    # Enable TF32 for faster matrix multiplications on Ampere+ GPUs
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+    # Set seed for reproducibility
+    torch.manual_seed(42)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
+
     # Hyperparameters
     batch_size = 64
     max_iters = 20000
@@ -281,6 +398,12 @@ def main() -> None:
 
     # Model
     model = DiffusionTransformer(config).to(device)
+
+    # Compile model if available (PyTorch 2.0+)
+    if hasattr(torch, "compile"):
+        print("Compiling model...")
+        model = torch.compile(model)
+
     model.init_weights()
 
     num_params = sum(p.numel() for p in model.parameters())
@@ -298,34 +421,23 @@ def main() -> None:
 
     # Data loader
     data_path = "data/tiny_shakespeare.txt"
-    data_loader, num_batches_per_epoch = get_data_loader(data_path, batch_size, config.seq_len, device)
-
-    # Load dataset tokens for context sampling
-    dataset_tokens = None
-    if config.context_len > 0:
-        with open(data_path, encoding="utf-8") as f:
-            text = f.read()
-        dataset_tokens = encode_text(text)
+    train_loader, val_loader, dataset_tokens = create_dataloaders(data_path, batch_size, config.seq_len)
 
     # Train
     print("Starting training...")
     train(
         model,
-        data_loader,
+        train_loader,
+        val_loader,
         mask_schedule,
         optimizer,
         num_steps=max_iters,
         sample_interval=eval_interval,
         dataset_tokens=dataset_tokens,
+        device=device,
     )
 
-    # Report total effective epochs seen during training
-    total_epochs = max_iters / num_batches_per_epoch
-    print(f"Total effective epochs over data: {total_epochs:.2f}")
-
     # Save model
-    import os
-
     os.makedirs("checkpoints", exist_ok=True)
     torch.save(model.state_dict(), "checkpoints/diffusion_transformer.pth")
     print("Model saved to checkpoints/diffusion_transformer.pth")
