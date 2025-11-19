@@ -27,7 +27,21 @@ def load_model(checkpoint_path: str, device: torch.device) -> DiffusionTransform
     """
     config = DiffusionASCIIConfig()
     model = DiffusionTransformer(config).to(device)
-    model.load_state_dict(torch.load(checkpoint_path, map_location=device))
+
+    state_dict = torch.load(checkpoint_path, map_location=device)
+
+    # Compile model if available (PyTorch 2.0+)
+    if hasattr(torch, "compile"):
+        model = torch.compile(model)
+    else:
+        # If not compiled remove _orig_mod prefix
+        unwanted_prefix = "_orig_mod."
+        for k, _ in list(state_dict.items()):
+            if k.startswith(unwanted_prefix):
+                state_dict[k[len(unwanted_prefix) :]] = state_dict.pop(k)
+
+    model.load_state_dict(state_dict)
+
     model.eval()
     return model
 
@@ -165,12 +179,7 @@ def main() -> None:
     args = parser.parse_args()
 
     # Device
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
+    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     print(f"Using device: {device}\n")
 
     # Load model
