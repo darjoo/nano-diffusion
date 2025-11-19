@@ -143,7 +143,7 @@ class BidirectionalSelfAttention(nn.Module):
         # Compute Q, K, V
         qkv = self.c_attn(x)
         q, k, v = qkv.split(self.n_embd, dim=2)
-        
+
         q = q.view(batch, seq_len, self.n_head, self.head_dim)
         k = k.view(batch, seq_len, self.n_head, self.head_dim)
         v = v.view(batch, seq_len, self.n_head, self.head_dim)
