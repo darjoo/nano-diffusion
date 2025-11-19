@@ -1,8 +1,11 @@
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
+@dataclass
 class DiffusionASCIIConfig:
     """Configuration class for the ASCII diffusion model.
 
@@ -27,7 +30,7 @@ class DiffusionASCIIConfig:
 
 
 class MLP(nn.Module):
-    """Multi-layer perceptron module with GELU activation.
+    """Multi-layer perceptron module with Squared ReLU activation.
 
     Args:
         config: Configuration object containing model hyperparameters.
@@ -48,7 +51,7 @@ class MLP(nn.Module):
             Output tensor of shape (batch_size, seq_len, n_embd).
         """
         x = self.fc(x)
-        x = F.relu(x) ** 2
+        x = F.gelu(x)
         x = self.proj(x)
         return x
 
@@ -84,9 +87,7 @@ class BidirectionalSelfAttention(nn.Module):
             )
         self.head_dim = self.n_embd // self.n_head
 
-        self.query = nn.Linear(config.n_embd, config.n_embd, bias=False)
-        self.key = nn.Linear(config.n_embd, config.n_embd, bias=False)
-        self.value = nn.Linear(config.n_embd, config.n_embd, bias=False)
+        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=False)
         self.proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
 
     def _rotate_half(self, x: torch.Tensor) -> torch.Tensor:
@@ -140,9 +141,12 @@ class BidirectionalSelfAttention(nn.Module):
         batch, seq_len, _ = x.size()
 
         # Compute Q, K, V
-        q = self.query(x).view(batch, seq_len, self.n_head, self.head_dim)
-        k = self.key(x).view(batch, seq_len, self.n_head, self.head_dim)
-        v = self.value(x).view(batch, seq_len, self.n_head, self.head_dim)
+        qkv = self.c_attn(x)
+        q, k, v = qkv.split(self.n_embd, dim=2)
+        
+        q = q.view(batch, seq_len, self.n_head, self.head_dim)
+        k = k.view(batch, seq_len, self.n_head, self.head_dim)
+        v = v.view(batch, seq_len, self.n_head, self.head_dim)
 
         # Apply RoPE
         cos, sin = cos_sin
@@ -178,7 +182,9 @@ class Block(nn.Module):
 
     def __init__(self, config: DiffusionASCIIConfig):
         super().__init__()
+        self.ln1 = nn.RMSNorm(config.n_embd, eps=1e-6)
         self.attn = BidirectionalSelfAttention(config)
+        self.ln2 = nn.RMSNorm(config.n_embd, eps=1e-6)
         self.mlp = MLP(config)
 
     def forward(self, x: torch.Tensor, cos_sin: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -193,8 +199,8 @@ class Block(nn.Module):
             Output tensor of shape (batch_size, seq_len, n_embd) after applying
             attention and MLP with residual connections.
         """
-        x = x + self.attn(x, cos_sin)
-        x = x + self.mlp(x)
+        x = x + self.attn(self.ln1(x), cos_sin)
+        x = x + self.mlp(self.ln2(x))
         return x
 
 
