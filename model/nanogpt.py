@@ -29,6 +29,29 @@ class DiffusionASCIIConfig:
     context_len: int = 16  # Number of context tokens that are never masked
 
 
+@dataclass
+class DiffusionGPT4Config:
+    """Configuration class for the GPT-4 diffusion model.
+
+    Attributes:
+        seq_len: Maximum sequence length (default: 2048).
+        vocab_size: Size of the vocabulary (default: 100278, extended for mask token).
+        mask_token_id: Token ID used for masking (default: 100277).
+        n_layer: Number of transformer layers (default: 24).
+        n_head: Number of attention heads (default: 16).
+        n_embd: Embedding dimension (default: 1024).
+        diffusion_steps: Number of diffusion steps (default: 256).
+    """
+
+    seq_len: int = 2048
+    vocab_size: int = 100278  # GPT-4 tokenizer vocab size + 1 for mask token
+    mask_token_id: int = 100277  # The [MASK] token ID
+    n_layer: int = 24
+    n_head: int = 16
+    n_embd: int = 1024
+    diffusion_steps: int = 256
+
+
 class MLP(nn.Module):
     """Multi-layer perceptron module with Squared ReLU activation.
 
