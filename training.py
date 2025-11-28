@@ -377,7 +377,7 @@ def main() -> None:
         torch.cuda.manual_seed_all(42)
 
     # Hyperparameters
-    batch_size = 64
+    batch_size = 128
     max_iters = 20000
     eval_interval = 500
     learning_rate = 1e-4
