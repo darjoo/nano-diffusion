@@ -196,7 +196,7 @@ def create_dataloaders(
     return train_loader, val_loader, dataset.tokens.view(-1)
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def evaluate(
     model: DiffusionTransformer,
     data_loader: DataLoader,
