@@ -9,6 +9,40 @@ import tqdm
 from model import DiffusionASCIIConfig, DiffusionTransformer
 
 
+def get_parameter_groups(model: DiffusionTransformer, weight_decay: float) -> list[dict]:
+    """Create parameter groups with proper weight decay configuration.
+
+    Weight decay should not be applied to:
+    - Embedding weights (they are lookup tables, not learned transformations)
+    - Normalization layer parameters (scale/shift should not be regularized)
+    - Bias terms (conventionally excluded from weight decay)
+
+    Args:
+        model: The model to get parameters from.
+        weight_decay: Weight decay value for parameters that should be regularized.
+
+    Returns:
+        List of parameter group dictionaries for the optimizer.
+    """
+    decay_params = []
+    no_decay_params = []
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+
+        # Exclude embeddings, normalization layers, and biases from weight decay
+        if "emb" in name or "norm" in name or "bias" in name:
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    return [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+
+
 class MaskedDiffusionSchedule:
     """A masked diffusion schedule for discrete diffusion models.
 
@@ -416,8 +450,10 @@ def main() -> None:
         context_len=config.context_len,
     )
 
-    # Optimizer
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-2)
+    # Optimizer with proper weight decay groups
+    weight_decay = 1e-2
+    param_groups = get_parameter_groups(model, weight_decay)
+    optimizer = torch.optim.AdamW(param_groups, lr=learning_rate)
 
     # Data loader
     data_path = "data/tiny_shakespeare.txt"
