@@ -417,14 +417,16 @@ class DiffusionTransformer(nn.Module):
 
             # Select top-k positions to unmask
             k_actual = min(k, masked_positions.sum(dim=1).max().item())
+            if k_actual == 0:
+                break
             _, topk_indices = torch.topk(confidences, k_actual, dim=1)
 
-            # Update the top-K positions
-            for batch in range(batch_size):
-                for idx in topk_indices[batch]:
-                    if masked_positions[batch, idx]:
-                        x[batch, idx] = predicted_tokens[batch, idx]
-                        masked_positions[batch, idx] = False
+            # Vectorized update: gather predicted tokens at topk positions and scatter into x
+            topk_predictions = predicted_tokens.gather(1, topk_indices)
+            x.scatter_(1, topk_indices, topk_predictions)
+
+            # Update masked positions: set topk positions to False
+            masked_positions.scatter_(1, topk_indices, False)
 
         return x
 
@@ -465,15 +467,22 @@ class DiffusionTransformer(nn.Module):
         # Select positions above confidence threshold
         selected_positions = (confidences >= confidence_threshold) & masked_positions
 
-        for batch in range(batch_size):
-            if masked_positions[batch].any() and not selected_positions[batch].any():
-                # Decode highest confidence token if none meet threshold
-                masked_confidences = confidences[batch].clone()
-                masked_confidences[~masked_positions[batch]] = -float("inf")
-                best_idx = torch.argmax(masked_confidences)
-                selected_positions[batch, best_idx] = True
+        # Vectorized fallback: for batches with no positions above threshold,
+        # select the highest confidence masked position
+        no_selection = masked_positions.any(dim=1) & ~selected_positions.any(dim=1)  # (batch_size,)
+        if no_selection.any():
+            # Mask out non-masked positions for finding the best masked position
+            masked_confidences = confidences.clone()
+            masked_confidences[~masked_positions] = -float("inf")
+            # Find best position per batch
+            best_indices = masked_confidences.argmax(dim=1)  # (batch_size,)
+            # Only update for batches that need fallback
+            fallback_mask = no_selection.unsqueeze(1) & (
+                torch.arange(x.size(1), device=device).unsqueeze(0) == best_indices.unsqueeze(1)
+            )
+            selected_positions = selected_positions | fallback_mask
 
-        # Update positions above threshold
+        # Update positions above threshold (vectorized)
         x = torch.where(selected_positions, predicted_tokens, x)
         masked_positions = masked_positions & ~selected_positions
 
