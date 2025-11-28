@@ -253,7 +253,7 @@ def train_step(
         )  # Average loss over masked tokens (safe division)
 
     # Backpropagation
-    optimizer.zero_grad()
+    optimizer.zero_grad(set_to_none=True)
 
     if scaler is not None:
         scaler.scale(loss).backward()
